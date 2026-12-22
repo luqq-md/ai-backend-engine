@@ -14,3 +14,4 @@ CREATE TABLE IF NOT EXISTS ai_requests (
 
 CREATE INDEX IF NOT EXISTS idx_ai_requests_created_at ON ai_requests (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ai_requests_status ON ai_requests (status);
+

@@ -30,6 +30,8 @@ public class AiRequestRepository {
             Integer latencyMs,
             Integer promptTokens,
             Integer completionTokens,
+            boolean cacheHit,
+            boolean fallbackUsed,
             String errorMessage,
             OffsetDateTime createdAt
     ) {
@@ -42,13 +44,17 @@ public class AiRequestRepository {
             String model,
             int latencyMs,
             int promptTokens,
-            int completionTokens
+            int completionTokens,
+            boolean cacheHit,
+            boolean fallbackUsed
     ) {
         jdbcClient.sql("""
                 INSERT INTO ai_requests
-                    (request_id, endpoint, provider, model, status, latency_ms, prompt_tokens, completion_tokens)
+                    (request_id, endpoint, provider, model, status, latency_ms,
+                     prompt_tokens, completion_tokens, cache_hit, fallback_used)
                 VALUES
-                    (:requestId, :endpoint, :provider, :model, 'SUCCESS', :latencyMs, :promptTokens, :completionTokens)
+                    (:requestId, :endpoint, :provider, :model, 'SUCCESS', :latencyMs,
+                     :promptTokens, :completionTokens, :cacheHit, :fallbackUsed)
                 """)
                 .param("requestId", requestId, Types.VARCHAR)
                 .param("endpoint", endpoint, Types.VARCHAR)
@@ -57,6 +63,8 @@ public class AiRequestRepository {
                 .param("latencyMs", latencyMs, Types.INTEGER)
                 .param("promptTokens", promptTokens, Types.INTEGER)
                 .param("completionTokens", completionTokens, Types.INTEGER)
+                .param("cacheHit", cacheHit, Types.BOOLEAN)
+                .param("fallbackUsed", fallbackUsed, Types.BOOLEAN)
                 .update();
     }
 
@@ -85,11 +93,11 @@ public class AiRequestRepository {
             log.warn("[{}] Failed to record failure row in ai_requests: {}", requestId, dbEx.getMessage());
         }
     }
-
     public List<AiRequestLog> findRecent(int limit) {
         return jdbcClient.sql("""
                 SELECT id, request_id, endpoint, provider, model, status,
-                       latency_ms, prompt_tokens, completion_tokens, error_message, created_at
+                       latency_ms, prompt_tokens, completion_tokens,
+                       cache_hit, fallback_used, error_message, created_at
                 FROM ai_requests
                 ORDER BY created_at DESC
                 LIMIT :limit
