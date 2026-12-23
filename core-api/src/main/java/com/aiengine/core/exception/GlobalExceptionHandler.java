@@ -1,6 +1,7 @@
 package com.aiengine.core.exception;
 
 import com.aiengine.core.config.RequestContext;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -77,6 +78,20 @@ public class GlobalExceptionHandler {
         attachMetadata(problem);
         return problem;
     }
+    @ExceptionHandler(CallNotPermittedException.class)
+    public ProblemDetail handleCircuitBreakerOpen(CallNotPermittedException ex) {
+        String requestId = RequestContext.currentRequestId();
+        log.error("[{}] All LLM circuit breakers OPEN: {}", requestId, ex.getMessage());
+
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+                HttpStatus.SERVICE_UNAVAILABLE,
+                "AI providers are temporarily unavailable. Please retry shortly.");
+        problem.setTitle("Service Unavailable");
+        problem.setProperty("requestId", requestId);
+        problem.setProperty("timestamp", Instant.now().toString());
+        return problem;
+    }
+
 
     private static void attachMetadata(ProblemDetail problem) {
         problem.setProperty("requestId", RequestContext.currentRequestId());

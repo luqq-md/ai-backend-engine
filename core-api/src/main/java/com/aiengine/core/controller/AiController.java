@@ -7,6 +7,8 @@ import com.aiengine.core.dto.AnalyzeRequest;
 import com.aiengine.core.dto.AnalyzeResponse;
 import com.aiengine.core.dto.StreamRequest;
 import com.aiengine.core.repository.AiRequestRepository;
+import com.aiengine.core.repository.AiRequestRepository.AiRequestLog;
+import com.aiengine.core.service.ResilientAiService;
 import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,19 +35,24 @@ import java.util.concurrent.TimeUnit;
 public class AiController {
 
     private static final Logger log = LoggerFactory.getLogger(AiController.class);
+    private static final String ANALYZE_ENDPOINT = "/api/v1/ai/analyze";
+    private static final String STREAM_ENDPOINT = "/api/v1/ai/stream";
 
     private final AiWorkerClient aiWorkerClient;
     private final AiRequestRepository repository;
     private final PromptCacheService promptCacheService;
+    private final ResilientAiService resilientAiService;
 
     public AiController(
             AiWorkerClient aiWorkerClient,
             AiRequestRepository repository,
-            PromptCacheService promptCacheService
+            PromptCacheService promptCacheService,
+            ResilientAiService resilientAiService
     ) {
         this.aiWorkerClient = aiWorkerClient;
         this.repository = repository;
         this.promptCacheService = promptCacheService;
+        this.resilientAiService = resilientAiService;
     }
 
     @PostMapping("/analyze")
@@ -58,20 +65,19 @@ public class AiController {
         boolean bypassCache = cacheControl != null
                 && cacheControl.toLowerCase(Locale.ROOT).contains("no-cache");
 
-        log.info("[{}] POST /api/v1/ai/analyze provider={} bypassCache={}",
-                requestId, request.provider(), bypassCache);
+        log.info("[{}] POST {} provider={} bypassCache={}",
+                requestId, ANALYZE_ENDPOINT, request.provider(), bypassCache);
 
+        // Stage 1: Check Redis prompt cache (unless client requested no-cache)
         if (!bypassCache) {
             Optional<AnalyzeResponse> cached = promptCacheService.get(request);
             if (cached.isPresent()) {
                 AnalyzeResponse hit = cached.get();
                 int totalLatencyMs = elapsedMs(startNanos);
-                log.info("[{}] Cache HIT for /api/v1/ai/analyze in {}ms", requestId, totalLatencyMs);
 
-                // Record 0 billed tokens on a cache hit so cost/usage queries stay accurate
                 repository.saveSuccess(
                         requestId,
-                        "/api/v1/ai/analyze",
+                        ANALYZE_ENDPOINT,
                         hit.provider(),
                         hit.model(),
                         totalLatencyMs,
@@ -81,44 +87,50 @@ public class AiController {
                         false
                 );
 
+                log.info("[{}] Cache HIT latencyMs={}", requestId, totalLatencyMs);
                 return ResponseEntity.ok()
                         .header("X-Cache", "HIT")
+                        .header("X-Fallback-Used", "false")
                         .body(hit);
             }
         }
 
+        // Stage 2: Cache MISS or BYPASS -> resilient Primary -> Fallback execution
         try {
-            AnalyzeResponse response = aiWorkerClient.analyze(request);
+            ResilientAiService.AiExecutionResult result = resilientAiService.analyze(request);
+            AnalyzeResponse response = result.response();
+            boolean fallbackUsed = result.fallbackUsed();
             int totalLatencyMs = elapsedMs(startNanos);
 
-            if (isCacheable(response)) {
+            // Never cache fallback answers under the primary provider's cache key
+            if (!fallbackUsed && isCacheable(response)) {
                 promptCacheService.put(request, response);
             }
 
             repository.saveSuccess(
                     requestId,
-                    "/api/v1/ai/analyze",
+                    ANALYZE_ENDPOINT,
                     response.provider(),
                     response.model(),
                     totalLatencyMs,
                     response.promptTokens(),
                     response.completionTokens(),
                     false,
-                    false
+                    fallbackUsed
             );
 
+            String cacheStatus = bypassCache ? "BYPASS" : "MISS";
+            log.info("[{}] Analyze SUCCESS provider={} model={} latencyMs={} cache={} fallbackUsed={}",
+                    requestId, response.provider(), response.model(), totalLatencyMs, cacheStatus, fallbackUsed);
+
             return ResponseEntity.ok()
-                    .header("X-Cache", bypassCache ? "BYPASS" : "MISS")
+                    .header("X-Cache", cacheStatus)
+                    .header("X-Fallback-Used", String.valueOf(fallbackUsed))
                     .body(response);
+
         } catch (Exception ex) {
             int totalLatencyMs = elapsedMs(startNanos);
-            repository.saveFailure(
-                    requestId,
-                    "/api/v1/ai/analyze",
-                    request.provider(),
-                    totalLatencyMs,
-                    ex.getMessage()
-            );
+            repository.saveFailure(requestId, ANALYZE_ENDPOINT, request.provider(), totalLatencyMs, ex.getMessage());
             throw ex;
         }
     }
@@ -127,27 +139,26 @@ public class AiController {
     public SseEmitter stream(@Valid @RequestBody StreamRequest request) {
         String requestId = RequestContext.currentRequestId();
         long startNanos = System.nanoTime();
-        log.info("[{}] POST /api/v1/ai/stream provider={}", requestId, request.provider());
-
-        // 60s emitter timeout gives headroom above Python's 30s & RestClient's 45s timeouts
         SseEmitter emitter = new SseEmitter(60_000L);
+
+        log.info("[{}] POST {} provider={}", requestId, STREAM_ENDPOINT, request.provider());
 
         Thread.startVirtualThread(() -> {
             try {
-                aiWorkerClient.stream(request, requestId, dataLine -> {
+                aiWorkerClient.stream(request, requestId, data -> {
                     try {
-                        emitter.send(SseEmitter.event().data(dataLine, MediaType.TEXT_PLAIN));
-                    } catch (IOException ioEx) {
-                        throw new UncheckedIOException(ioEx);
+                        emitter.send(SseEmitter.event().data(data));
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
                     }
                 });
 
                 int totalLatencyMs = elapsedMs(startNanos);
                 repository.saveSuccess(
                         requestId,
-                        "/api/v1/ai/stream",
-                        request.provider() != null ? request.provider() : "default",
-                        null,
+                        STREAM_ENDPOINT,
+                        request.provider() != null ? request.provider() : "gemini",
+                        "stream",
                         totalLatencyMs,
                         0,
                         0,
@@ -157,14 +168,7 @@ public class AiController {
                 emitter.complete();
             } catch (Exception ex) {
                 int totalLatencyMs = elapsedMs(startNanos);
-                log.error("[{}] Stream failed after {}ms: {}", requestId, totalLatencyMs, ex.getMessage());
-                repository.saveFailure(
-                        requestId,
-                        "/api/v1/ai/stream",
-                        request.provider(),
-                        totalLatencyMs,
-                        ex.getMessage()
-                );
+                repository.saveFailure(requestId, STREAM_ENDPOINT, request.provider(), totalLatencyMs, ex.getMessage());
                 emitter.completeWithError(ex);
             }
         });
@@ -173,9 +177,7 @@ public class AiController {
     }
 
     @GetMapping("/requests")
-    public List<AiRequestRepository.AiRequestLog> recentRequests(
-            @RequestParam(defaultValue = "20") int limit
-    ) {
+    public List<AiRequestLog> recentRequests(@RequestParam(defaultValue = "20") int limit) {
         int safeLimit = Math.clamp(limit, 1, 100);
         return repository.findRecent(safeLimit);
     }
@@ -186,7 +188,6 @@ public class AiController {
                 && response.analysis().summary() != null
                 && !response.analysis().summary().isBlank();
     }
-
 
     private static int elapsedMs(long startNanos) {
         return (int) TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
